@@ -7,7 +7,18 @@ it: Claude Code writes `~/.claude/sessions/<pid>.json` for every
 interactive process with its real `sessionId`. Walking up our parent-
 process chain finds that file for the exact TUI that invoked us.
 
-On success: prints the session_id to stdout, exits 0.
+The nearest interactive record on the chain is the answer. Its recorded
+cwd is NOT compared with the caller's $PWD: Claude Code records the cwd
+the TUI started in, while the slash-command shell inherits whatever
+directory the session has cd'ed into since, so the two legitimately
+differ. A mismatch is only noted in the trace.
+
+Usage: claude-slack-bridge-session-id [--with-cwd] [SHELL_CWD]
+
+On success: prints the session_id to stdout, exits 0. With --with-cwd,
+prints a second line holding the session's recorded cwd (SHELL_CWD if the
+record has none) — bind callers must use it rather than $PWD, because the
+daemon locates the transcript under ~/.claude/projects/<encoded cwd>/.
 On failure: prints a diagnostic dump to stderr, exits 1. Callers must
 fail loudly — silently falling back to a heuristic (e.g. newest jsonl in
 cwd) can bind to the wrong session when the cwd has parallel sessions.
@@ -69,6 +80,17 @@ def _same_path(a: str, b: str) -> bool:
 
 
 def resolve_session_id(cwd: str, *, trace: list[str] | None = None) -> str | None:
+    found = resolve_session(cwd, trace=trace)
+    return found[0] if found else None
+
+
+def resolve_session(
+    cwd: str, *, trace: list[str] | None = None
+) -> tuple[str, str] | None:
+    """Return (session_id, recorded_cwd) of the nearest interactive TUI.
+
+    `cwd` is the caller's shell cwd; it is used only to annotate the trace.
+    """
     sessions_dir = Path.home() / ".claude" / "sessions"
     if not sessions_dir.is_dir():
         if trace is not None:
@@ -99,14 +121,15 @@ def resolve_session_id(cwd: str, *, trace: list[str] | None = None) -> str | Non
             if trace is not None:
                 trace.append(f"pid={pid}: kind={kind!r} (skip)")
             continue
-        if cwd and not _same_path(rec_cwd, cwd):
-            if trace is not None:
-                trace.append(f"pid={pid}: cwd mismatch (record={rec_cwd!r} vs {cwd!r})")
-            continue
         if sid:
             if trace is not None:
                 trace.append(f"pid={pid}: matched sessionId={sid}")
-            return str(sid)
+                if cwd and not _same_path(rec_cwd, cwd):
+                    trace.append(
+                        f"pid={pid}: record cwd {rec_cwd!r} differs from shell cwd "
+                        f"{cwd!r} (session has cd'ed; not a reason to reject)"
+                    )
+            return str(sid), str(rec_cwd)
         if trace is not None:
             trace.append(f"pid={pid}: no sessionId field")
     if trace is not None:
@@ -115,12 +138,18 @@ def resolve_session_id(cwd: str, *, trace: list[str] | None = None) -> str | Non
 
 
 def main() -> int:
-    cwd = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
+    args = sys.argv[1:]
+    with_cwd = "--with-cwd" in args
+    args = [a for a in args if a != "--with-cwd"]
+    cwd = args[0] if args else os.getcwd()
     debug = os.environ.get("SLACK_BRIDGE_RESOLVER_DEBUG")
     trace: list[str] | None = [] if debug else None
-    sid = resolve_session_id(cwd, trace=trace)
-    if sid:
+    found = resolve_session(cwd, trace=trace)
+    if found:
+        sid, rec_cwd = found
         print(sid)
+        if with_cwd:
+            print(rec_cwd or cwd)
         if debug:
             for line in trace or []:
                 print(f"[resolver] {line}", file=sys.stderr)
