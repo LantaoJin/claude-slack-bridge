@@ -31,7 +31,13 @@ fi
 # ~/.claude/sessions/<pid>.json — walking up our parent chain finds it.
 # No mtime fallback: picking "newest jsonl in cwd" silently binds to the
 # wrong session when the cwd has parallel/older sessions. Fail loudly.
-SESSION_ID=$("${CLAUDE_PLUGIN_ROOT}/bin/claude-slack-bridge-session-id" "$PWD")
+# --with-cwd adds the session's recorded (start) cwd on line 2; bind with
+# that, not $PWD, since the shell may have cd'ed into a subdirectory and
+# the daemon finds the transcript by the session's project directory.
+RESOLVED=$("${CLAUDE_PLUGIN_ROOT}/bin/claude-slack-bridge-session-id" --with-cwd "$PWD")
+SESSION_ID=$(printf '%s\n' "$RESOLVED" | sed -n 1p)
+SESSION_CWD=$(printf '%s\n' "$RESOLVED" | sed -n 2p)
+SESSION_CWD=${SESSION_CWD:-$PWD}
 if [ -z "$SESSION_ID" ]; then
     echo "❌ Could not resolve this TUI's session_id."
     echo "   The resolver walks up from pid $$ looking for ~/.claude/sessions/<pid>.json."
@@ -42,7 +48,7 @@ fi
 
 RESULT=$(curl -s -X POST http://127.0.0.1:7778/sessions/bind \
   -H "Content-Type: application/json" \
-  -d "{\"session_id\": \"$SESSION_ID\", \"name\": \"TUI-${SESSION_ID:0:12}\", \"cwd\": \"$PWD\", \"tmux_pane_id\": \"${TMUX_PANE:-}\"}")
+  -d "{\"session_id\": \"$SESSION_ID\", \"name\": \"TUI-${SESSION_ID:0:12}\", \"cwd\": \"$SESSION_CWD\", \"tmux_pane_id\": \"${TMUX_PANE:-}\"}")
 echo "$RESULT" | grep -q '"ok"' && echo "✅ Session $SESSION_ID bound to Slack" || echo "⚠️ Bind: $RESULT"
 
 # Step 3: Mark session as explicitly opted-in to sync
