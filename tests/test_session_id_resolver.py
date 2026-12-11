@@ -71,16 +71,30 @@ def test_resolves_via_parent_chain(
     assert resolver.resolve_session_id("/proj/a") == "real-sid"
 
 
-def test_skips_mismatched_cwd(
+def test_accepts_record_when_shell_cwd_is_a_subdirectory(
     fake_home: Path, resolver: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Nearest ancestor is a session for a DIFFERENT cwd — resolver must skip it
-    # and keep walking rather than claim that session.
-    _write_session(fake_home, 500, cwd="/proj/other", sessionId="wrong")
-    _write_session(fake_home, 900, cwd="/proj/mine", sessionId="right")
+    # Claude Code records the cwd the TUI started in; the slash-command shell
+    # inherits whatever directory the session has since cd'ed into. The
+    # parent-pid chain already identifies the TUI, so a cwd difference must
+    # not reject the record (doing so sent callers to a newest-jsonl guess).
+    _write_session(fake_home, 4242, cwd="/proj/a", sessionId="real-sid")
+    _patch_parent_chain(monkeypatch, resolver, [100, 200, 4242, 1])
+
+    assert resolver.resolve_session_id("/proj/a/sub/dir") == "real-sid"
+
+
+def test_nearest_interactive_record_wins_over_outer_cwd_match(
+    fake_home: Path, resolver: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A TUI started from another TUI's shell: the inner one (nearest ancestor)
+    # is the one running the slash command, even if the shell's cwd happens
+    # to equal the OUTER session's recorded cwd.
+    _write_session(fake_home, 500, cwd="/proj/inner", sessionId="inner")
+    _write_session(fake_home, 900, cwd="/proj/outer", sessionId="outer")
     _patch_parent_chain(monkeypatch, resolver, [100, 500, 900, 1])
 
-    assert resolver.resolve_session_id("/proj/mine") == "right"
+    assert resolver.resolve_session_id("/proj/outer") == "inner"
 
 
 def test_skips_non_interactive_kind(
@@ -163,6 +177,39 @@ def test_main_prints_sid_and_exits_zero(
     assert capsys.readouterr().out.strip() == "abc"
 
 
+def test_main_with_cwd_prints_sid_then_record_cwd(
+    fake_home: Path,
+    resolver: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Bind callers need the session's recorded cwd, not $PWD: the daemon
+    # finds the transcript at ~/.claude/projects/<encoded cwd>/<sid>.jsonl,
+    # and that directory is keyed by the cwd the session started in.
+    _write_session(fake_home, 777, cwd="/proj/a", sessionId="abc")
+    _patch_parent_chain(monkeypatch, resolver, [100, 777, 1])
+    monkeypatch.setattr(resolver.sys, "argv", ["resolver", "--with-cwd", "/proj/a/sub"])
+
+    assert resolver.main() == 0
+    assert capsys.readouterr().out.splitlines() == ["abc", "/proj/a"]
+
+
+def test_main_with_cwd_falls_back_to_shell_cwd_when_record_has_none(
+    fake_home: Path,
+    resolver: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (fake_home / ".claude" / "sessions" / "777.json").write_text(
+        json.dumps({"pid": 777, "sessionId": "abc", "kind": "interactive"})
+    )
+    _patch_parent_chain(monkeypatch, resolver, [100, 777, 1])
+    monkeypatch.setattr(resolver.sys, "argv", ["resolver", "--with-cwd", "/proj/a"])
+
+    assert resolver.main() == 0
+    assert capsys.readouterr().out.splitlines() == ["abc", "/proj/a"]
+
+
 def test_main_exits_one_on_failure(
     fake_home: Path,
     resolver: ModuleType,
@@ -203,17 +250,20 @@ def test_matches_cwd_via_realpath(
 def test_trace_logs_each_candidate(
     fake_home: Path, resolver: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _write_session(fake_home, 500, cwd="/proj/other", sessionId="wrong-cwd")
+    (fake_home / ".claude" / "sessions" / "500.json").write_text("{ not json")
     _write_session(fake_home, 700, kind="print", sessionId="wrong-kind")
     _write_session(fake_home, 900, cwd="/proj/a", sessionId="right")
-    _patch_parent_chain(monkeypatch, resolver, [100, 500, 700, 900, 1])
+    _patch_parent_chain(monkeypatch, resolver, [100, 300, 500, 700, 900, 1])
 
     trace: list[str] = []
-    assert resolver.resolve_session_id("/proj/a", trace=trace) == "right"
+    assert resolver.resolve_session_id("/proj/a/sub", trace=trace) == "right"
     blob = "\n".join(trace)
-    assert "cwd mismatch" in blob  # pid=500 branch
+    assert "pid=300: no 300.json" in blob  # missing-file branch
+    assert "pid=500: corrupt" in blob  # corrupt-json branch
     assert "kind='print'" in blob or 'kind="print"' in blob  # pid=700 branch
     assert "matched sessionId=right" in blob  # pid=900 branch
+    # A cwd difference is reported, not used to reject the match.
+    assert "differs from shell cwd" in blob
 
 
 def test_ppid_falls_back_to_ps_when_procfs_absent(
